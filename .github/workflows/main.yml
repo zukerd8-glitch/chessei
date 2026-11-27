@@ -8,19 +8,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download and unzip project
+        env:
+          ZIP_URL: https://github.com/zukerd8-glitch/chessei/releases/download/v.3/ChessVision.zip
         run: |
-          curl -L -f "https://github.com" -o project.zip
+          curl -L -f "$ZIP_URL" -o project.zip
           mkdir -p extracted
           unzip -q project.zip -d extracted
           PROJECT_DIR=$(find extracted -maxdepth 3 -name "settings.gradle*" -exec dirname {} \; | head -n 1)
           echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
-
-      - name: Fix lifecycleScope in MainActivity.kt
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          MAIN_ACT=$(find . -name "MainActivity.kt" | head -n 1)
-          sed -i 's/import androidx.lifecycle.lifecycleScope/import kotlinx.coroutines.CoroutineScope\nimport kotlinx.coroutines.Dispatchers/g' "$MAIN_ACT"
-          sed -i 's/lifecycleScope.launch/CoroutineScope(Dispatchers.Main).launch/g' "$MAIN_ACT"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4

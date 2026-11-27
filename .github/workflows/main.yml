@@ -14,9 +14,22 @@ jobs:
         run: |
           mkdir -p extracted
           unzip -q *.zip -d extracted
-          # Находим папку, где лежит build.gradle или build.gradle.kts
           PROJECT_DIR=$(find extracted -maxdepth 3 -name "settings.gradle*" -exec dirname {} \; | head -n 1)
           echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
+
+      - name: Download and embed Stockfish
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          mkdir -p app/src/main/assets
+          curl -L -s "https://github.com" -o sf.tar.gz
+          tar -xzf sf.tar.gz
+          # Находим самый большой исполняемый файл внутри распакованной папки и кладем в assets как stockfish
+          SF_BIN=$(find stockfish -type f -executable | head -n 1)
+          if [ -z "$SF_BIN" ]; then
+            SF_BIN=$(find stockfish -type f -size +20M | head -n 1)
+          fi
+          cp "$SF_BIN" app/src/main/assets/stockfish
+          rm -rf sf.tar.gz stockfish
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4

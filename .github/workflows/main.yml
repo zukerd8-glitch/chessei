@@ -21,15 +21,7 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           mkdir -p app/src/main/assets
-          curl -L -s "https://github.com" -o sf.tar.gz
-          tar -xzf sf.tar.gz
-          # Находим самый большой исполняемый файл внутри распакованной папки и кладем в assets как stockfish
-          SF_BIN=$(find stockfish -type f -executable | head -n 1)
-          if [ -z "$SF_BIN" ]; then
-            SF_BIN=$(find stockfish -type f -size +20M | head -n 1)
-          fi
-          cp "$SF_BIN" app/src/main/assets/stockfish
-          rm -rf sf.tar.gz stockfish
+          curl -L -f "https://github.com/zukerd8-glitch/chessei/releases/download/v.1/stockfish" -o app/src/main/assets/stockfish
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -55,3 +47,4 @@ jobs:
         with:
           name: app-debug
           path: ${{ env.PROJECT_DIR }}/**/build/outputs/apk/debug/*.apk
+

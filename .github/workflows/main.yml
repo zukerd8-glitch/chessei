@@ -3,19 +3,696 @@ name: Build APK from Release ZIP
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - name: Download and unzip project
         env:
           ZIP_URL: https://github.com/zukerd8-glitch/chessei/releases/download/v.3/ChessVision.zip
         run: |
-          curl -L -f "$ZIP_URL" -o project.zip
+          set -e
+
+          curl -L --fail --retry 3 "$ZIP_URL" -o project.zip
+
           mkdir -p extracted
           unzip -q project.zip -d extracted
-          PROJECT_DIR=$(find extracted -maxdepth 3 -name "settings.gradle*" -exec dirname {} \; | head -n 1)
-          echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
+
+          PROJECT_DIR=$(find extracted -type f \( -name "settings.gradle" -o -name "settings.gradle.kts" \) -print -quit | xargs dirname)
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: settings.gradle not found"
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Project directory: $PROJECT_DIR"
+
+      - name: Write clean MainActivity.kt
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -e
+
+          MAIN_ACT=$(find app/src/main -name "MainActivity.kt" -print -quit)
+
+          if [ -z "$MAIN_ACT" ]; then
+            echo "ERROR: MainActivity.kt not found"
+            exit 1
+          fi
+
+          mkdir -p "$(dirname "$MAIN_ACT")"
+
+          cat << 'EOF' > "$MAIN_ACT"
+          package com.chessvision.app
+
+          import android.app.Activity
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.GridLayout
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.Job
+          import kotlinx.coroutines.cancel
+          import kotlinx.coroutines.launch
+
+          class MainActivity : Activity() {
+
+              private val engine by lazy { EngineManager(this) }
+
+              private val mainScope = CoroutineScope(Dispatchers.Main + Job())
+
+              private lateinit var boardGrid: GridLayout
+              private lateinit var fenInput: EditText
+              private lateinit var fenPanel: LinearLayout
+              private lateinit var status: TextView
+              private lateinit var results: LinearLayout
+              private lateinit var analyzeButton: Button
+              private lateinit var depthText: TextView
+
+              private var depth = 14
+
+              private var board = Array(8) { CharArray(8) { ' ' } }
+
+              private var activeColor = "w"
+              private var castling = "KQkq"
+              private var enPassant = "-"
+              private var halfmove = 0
+              private var fullmove = 1
+
+              private var selected: Pair<Int, Int>? = null
+
+              private val bg = Color.rgb(15, 19, 26)
+              private val panel = Color.rgb(27, 34, 45)
+              private val mainText = Color.rgb(240, 243, 248)
+              private val muted = Color.rgb(160, 170, 185)
+              private val lightSquare = Color.rgb(232, 220, 196)
+              private val darkSquare = Color.rgb(105, 137, 119)
+              private val highlight = Color.rgb(213, 176, 75)
+              private val green = Color.rgb(31, 83, 58)
+              private val red = Color.rgb(83, 43, 48)
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  loadFen(START_FEN)
+
+                  buildScreen()
+                  renderBoard()
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  mainScope.cancel()
+              }
+
+              private fun buildScreen() {
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(18), dp(16), dp(22))
+                      setBackgroundColor(bg)
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "CHESSVISION"
+                      textSize = 25f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(mainText)
+                  })
+
+                  root.addView(TextView(this).apply {
+                      text = "Учебный анализ позиций · Stockfish"
+                      textSize = 12f
+                      setTextColor(muted)
+                  }, lp(top = 3, bottom = 16))
+
+                  root.addView(section("ШАХМАТНАЯ ДОСКА"))
+
+                  boardGrid = GridLayout(this).apply {
+                      columnCount = 8
+                      rowCount = 8
+                      useDefaultMargins = false
+                  }
+
+                  root.addView(boardGrid, lp())
+
+                  val controls = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER
+                  }
+
+                  controls.addView(
+                      smallButton("Начальная позиция") {
+                          loadFen(START_FEN)
+                          renderBoard()
+                          updateFenField()
+                      },
+                      weightLp()
+                  )
+
+                  controls.addView(
+                      smallButton("Сменить ход") {
+                          activeColor = if (activeColor == "w") "b" else "w"
+                          updateFenField()
+
+                          status.text = if (activeColor == "w")
+                              "Сейчас ход белых."
+                          else
+                              "Сейчас ход чёрных."
+                      },
+                      weightLp()
+                  )
+
+                  root.addView(controls, lp(top = 10, bottom = 10))
+
+                  root.addView(
+                      smallButton("Импортировать FEN / показать FEN") {
+                          fenPanel.visibility =
+                              if (fenPanel.visibility == View.VISIBLE)
+                                  View.GONE
+                              else
+                                  View.VISIBLE
+
+                          updateFenField()
+                      },
+                      lp(bottom = 12)
+                  )
+
+                  fenPanel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      visibility = View.GONE
+                      setPadding(dp(10), dp(10), dp(10), dp(10))
+                      setBackgroundColor(panel)
+                  }
+
+                  fenInput = EditText(this).apply {
+                      setTextColor(mainText)
+                      setHintTextColor(muted)
+                      textSize = 12f
+                      setHint("Вставь FEN позиции")
+                      minLines = 2
+                      maxLines = 4
+                      gravity = Gravity.TOP
+                      setPadding(dp(8), dp(8), dp(8), dp(8))
+                      setBackgroundColor(Color.rgb(38, 46, 58))
+                  }
+
+                  fenPanel.addView(fenInput, lp(bottom = 8))
+
+                  fenPanel.addView(
+                      smallButton("Загрузить позицию на доску") {
+
+                          val value = fenInput.text.toString().trim()
+
+                          val error = FenValidator.validate(value)
+
+                          if (error != null) {
+                              showError(error)
+                          } else {
+                              loadFen(value)
+                              renderBoard()
+
+                              status.setTextColor(muted)
+                              status.text = "Позиция загружена."
+                          }
+                      }
+                  )
+
+                  fenPanel.addView(
+                      smallButton("Скопировать текущий FEN") {
+
+                          val clipboard =
+                              getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+
+                          clipboard.setPrimaryClip(
+                              ClipData.newPlainText("ChessVision FEN", currentFen())
+                          )
+
+                          status.setTextColor(muted)
+                          status.text = "FEN скопирован."
+                      },
+                      lp(top = 6)
+                  )
+
+                  root.addView(fenPanel, lp(bottom = 14))
+
+                  root.addView(section("ГЛУБИНА АНАЛИЗА"))
+
+                  depthText = TextView(this).apply {
+                      text = "Глубина: $depth"
+                      textSize = 13f
+                      setTextColor(muted)
+                  }
+
+                  root.addView(depthText)
+
+                  val depthControls = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+
+                  depthControls.addView(
+                      smallButton("−") {
+                          depth = (depth - 1).coerceAtLeast(5)
+                          depthText.text = "Глубина: $depth"
+                      },
+                      weightLp()
+                  )
+
+                  depthControls.addView(
+                      smallButton("+") {
+                          depth = (depth + 1).coerceAtMost(24)
+                          depthText.text = "Глубина: $depth"
+                      },
+                      weightLp()
+                  )
+
+                  root.addView(depthControls, lp(bottom = 10))
+
+                  analyzeButton = smallButton("АНАЛИЗИРОВАТЬ") {
+                      startAnalysis()
+                  }
+
+                  root.addView(analyzeButton, lp(bottom = 10))
+
+                  status = TextView(this).apply {
+                      text = "Выбери фигуру и клетку назначения."
+                      textSize = 12f
+                      setTextColor(muted)
+                  }
+
+                  root.addView(status, lp(bottom = 12))
+
+                  root.addView(section("ВАРИАНТЫ STOCKFISH"))
+
+                  results = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                  }
+
+                  root.addView(results)
+
+                  val scroll = ScrollView(this).apply {
+                      isFillViewport = true
+                      addView(root)
+                  }
+
+                  setContentView(scroll)
+              }
+
+              private fun renderBoard() {
+
+                  boardGrid.removeAllViews()
+
+                  val size =
+                      (resources.displayMetrics.widthPixels - dp(32)) / 8
+
+                  for (r in 0..7) {
+                      for (c in 0..7) {
+
+                          val square = Button(this).apply {
+
+                              text = pieceGlyph(board[r][c])
+                              textSize = 29f
+
+                              setPadding(0, 0, 0, 0)
+
+                              minWidth = 0
+                              minimumWidth = 0
+                              minHeight = 0
+                              minimumHeight = 0
+
+                              gravity = Gravity.CENTER
+
+                              setTextColor(
+                                  if (board[r][c].isUpperCase())
+                                      Color.WHITE
+                                  else
+                                      Color.rgb(25, 28, 32)
+                              )
+
+                              val baseColor =
+                                  if ((r + c) % 2 == 0)
+                                      lightSquare
+                                  else
+                                      darkSquare
+
+                              setBackgroundColor(
+                                  if (selected == Pair(r, c))
+                                      highlight
+                                  else
+                                      baseColor
+                              )
+
+                              layoutParams = GridLayout.LayoutParams().apply {
+                                  width = size
+                                  height = size
+                                  rowSpec = GridLayout.spec(r)
+                                  columnSpec = GridLayout.spec(c)
+                                  setMargins(0, 0, 0, 0)
+                              }
+
+                              setOnClickListener {
+                                  onSquareTap(r, c)
+                              }
+                          }
+
+                          boardGrid.addView(square)
+                      }
+                  }
+              }
+
+              private fun onSquareTap(r: Int, c: Int) {
+
+                  val first = selected
+
+                  if (first == null) {
+                      if (board[r][c] != ' ') {
+                          selected = Pair(r, c)
+                          renderBoard()
+                      }
+                      return
+                  }
+
+                  if (first.first == r && first.second == c) {
+                      selected = null
+                      renderBoard()
+                      return
+                  }
+
+                  val piece = board[first.first][first.second]
+
+                  if (
+                      board[r][c] != ' ' &&
+                      board[r][c].isUpperCase() == piece.isUpperCase()
+                  ) {
+                      selected = Pair(r, c)
+                      renderBoard()
+                      return
+                  }
+
+                  val captured = board[r][c] != ' '
+                  val moving = piece.lowercaseChar()
+
+                  board[r][c] =
+                      if (moving == 'p' && (r == 0 || r == 7)) {
+                          if (piece.isUpperCase()) 'Q' else 'q'
+                      } else {
+                          piece
+                      }
+
+                  board[first.first][first.second] = ' '
+
+                  if (moving == 'p' || captured) {
+                      halfmove = 0
+                  } else {
+                      halfmove++
+                  }
+
+                  if (activeColor == "b") {
+                      fullmove++
+                  }
+
+                  activeColor = if (activeColor == "w") "b" else "w"
+
+                  castling = "-"
+                  enPassant = "-"
+
+                  selected = null
+
+                  renderBoard()
+                  updateFenField()
+              }
+
+              private fun startAnalysis() {
+
+                  val fen = currentFen()
+
+                  val validationError = FenValidator.validate(fen)
+
+                  if (validationError != null) {
+                      showError(validationError)
+                      return
+                  }
+
+                  analyzeButton.isEnabled = false
+                  analyzeButton.text = "АНАЛИЗИРУЮ…"
+
+                  status.setTextColor(muted)
+                  status.text = "Stockfish рассчитывает варианты..."
+
+                  results.removeAllViews()
+
+                  mainScope.launch {
+
+                      try {
+
+                          val lines = engine.analyze(
+                              fen,
+                              depth = depth,
+                              multiPv = 3
+                          )
+
+                          results.removeAllViews()
+
+                          if (lines.isEmpty()) {
+
+                              status.text = "Движок не вернул варианты."
+
+                          } else {
+
+                              status.text =
+                                  "Анализ завершён · глубина ${lines.maxOf { it.depth }}"
+
+                              lines.sortedBy { it.multipv }.forEach {
+                                  addResultCard(it)
+                              }
+                          }
+
+                      } catch (error: Exception) {
+
+                          showError(error.message ?: "Ошибка анализа.")
+
+                      } finally {
+
+                          analyzeButton.isEnabled = true
+                          analyzeButton.text = "АНАЛИЗИРОВАТЬ"
+                      }
+                  }
+              }
+
+              private fun addResultCard(line: EngineManager.AnalysisLine) {
+
+                  val isBest = line.multipv == 1
+
+                  val card = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(12), dp(10), dp(12), dp(10))
+                      setBackgroundColor(if (isBest) green else red)
+                  }
+
+                  card.addView(TextView(this).apply {
+                      text = if (isBest)
+                          "ЛУЧШАЯ ЛИНИЯ"
+                      else
+                          "АЛЬТЕРНАТИВА ${line.multipv}"
+
+                      textSize = 11f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(Color.WHITE)
+                  })
+
+                  card.addView(TextView(this).apply {
+                      text = line.score
+                      textSize = 19f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(Color.WHITE)
+                  }, lp(top = 4))
+
+                  card.addView(TextView(this).apply {
+                      text = line.moves
+                      textSize = 14f
+                      setTextColor(Color.WHITE)
+                  }, lp(top = 6))
+
+                  results.addView(card, lp(bottom = 8))
+              }
+
+              private fun loadFen(fen: String) {
+
+                  val parts = fen.trim().split(Regex("\\s+"))
+
+                  val rows = parts[0].split("/")
+
+                  for (r in 0..7) {
+
+                      var c = 0
+
+                      for (ch in rows[r]) {
+
+                          if (ch.isDigit()) {
+
+                              repeat(ch.digitToInt()) {
+                                  if (c < 8) board[r][c++] = ' '
+                              }
+
+                          } else if (c < 8) {
+
+                              board[r][c++] = ch
+                          }
+                      }
+                  }
+
+                  activeColor = parts.getOrElse(1) { "w" }
+                  castling = parts.getOrElse(2) { "-" }
+                  enPassant = parts.getOrElse(3) { "-" }
+
+                  halfmove =
+                      parts.getOrElse(4) { "0" }.toIntOrNull() ?: 0
+
+                  fullmove =
+                      parts.getOrElse(5) { "1" }.toIntOrNull() ?: 1
+
+                  selected = null
+              }
+
+              private fun currentFen(): String {
+
+                  val sb = StringBuilder()
+
+                  for (r in 0..7) {
+
+                      var empty = 0
+
+                      for (c in 0..7) {
+
+                          val ch = board[r][c]
+
+                          if (ch == ' ') {
+
+                              empty++
+
+                          } else {
+
+                              if (empty > 0) {
+                                  sb.append(empty)
+                                  empty = 0
+                              }
+
+                              sb.append(ch)
+                          }
+                      }
+
+                      if (empty > 0) {
+                          sb.append(empty)
+                      }
+
+                      if (r < 7) {
+                          sb.append('/')
+                      }
+                  }
+
+                  return sb.append(
+                      " $activeColor $castling $enPassant $halfmove $fullmove"
+                  ).toString()
+              }
+
+              private fun updateFenField() {
+                  if (::fenInput.isInitialized) {
+                      fenInput.setText(currentFen())
+                  }
+              }
+
+              private fun pieceGlyph(piece: Char): String =
+                  when (piece) {
+                      'K' -> "♔"
+                      'Q' -> "♕"
+                      'R' -> "♖"
+                      'B' -> "♗"
+                      'N' -> "♘"
+                      'P' -> "♙"
+
+                      'k' -> "♚"
+                      'q' -> "♛"
+                      'r' -> "♜"
+                      'b' -> "♝"
+                      'n' -> "♞"
+                      'p' -> "♟"
+
+                      else -> ""
+                  }
+
+              private fun showError(msg: String) {
+                  status.text = msg
+                  status.setTextColor(Color.rgb(255, 145, 145))
+              }
+
+              private fun section(title: String) =
+                  TextView(this).apply {
+                      text = title
+                      textSize = 11f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(muted)
+                      letterSpacing = 0.08f
+                      setPadding(0, dp(4), 0, dp(6))
+                  }
+
+              private fun smallButton(
+                  label: String,
+                  onClick: () -> Unit
+              ) = Button(this).apply {
+                  text = label
+                  isAllCaps = false
+                  textSize = 13f
+                  setOnClickListener { onClick() }
+              }
+
+              private fun lp(
+                  top: Int = 0,
+                  bottom: Int = 0
+              ) = LinearLayout.LayoutParams(
+                  ViewGroup.LayoutParams.MATCH_PARENT,
+                  ViewGroup.LayoutParams.WRAP_CONTENT
+              ).apply {
+                  topMargin = dp(top)
+                  bottomMargin = dp(bottom)
+              }
+
+              private fun weightLp() =
+                  LinearLayout.LayoutParams(
+                      0,
+                      ViewGroup.LayoutParams.WRAP_CONTENT,
+                      1f
+                  )
+
+              private fun dp(value: Int): Int =
+                  (value * resources.displayMetrics.density).toInt()
+
+              companion object {
+                  private const val START_FEN =
+                      "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+              }
+          }
+          EOF
+
+          echo "MainActivity.kt written successfully"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -25,19 +702,43 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Install Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: Verify project
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          test -f settings.gradle.kts || test -f settings.gradle
+          test -f app/build.gradle.kts || test -f app/build.gradle
+          test -f app/src/main/AndroidManifest.xml
+          test -f app/src/main/java/com/chessvision/app/EngineManager.kt
+          test -f app/src/main/java/com/chessvision/app/FenValidator.kt
 
       - name: Build Debug APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
+          set -e
+
           if [ -f "./gradlew" ]; then
             chmod +x gradlew
-            ./gradlew assembleDebug
+            ./gradlew --no-daemon --stacktrace assembleDebug
           else
-            gradle assembleDebug
+            gradle --no-daemon --stacktrace assembleDebug
           fi
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug
-          path: ${{ env.PROJECT_DIR }}/**/build/outputs/apk/debug/*.apk
+          name: ChessVision-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
